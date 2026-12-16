@@ -1,0 +1,170 @@
+Kubernetes installation steps:
+
+1. Create a script on each machine (vi script.sh) :
+
+#!/bin/bash
+set -e
+sudo swapoff -a
+
+# Bootstrap for Kubernetes v1.37 nodes (installs docker, kubeadm/kubelet/kubectl, cri-dockerd)
+
+# Variables - adjust if you want a specific patch
+K8S_MINOR="v1.37"
+K8S_PKG_VERSION="1.37.3-1.1"
+CRID_VER="0.4.11"             # cri-dockerd release (update if you prefer other)
+
+# Update & prerequisites
+sudo apt update -y
+sudo apt install -y apt-transport-https ca-certificates curl gnupg lsb-release software-properties-common wget
+
+# Install Docker and enable it
+sudo apt install -y docker.io
+sudo systemctl enable --now docker
+
+# Kernel modules & sysctl required for kubeadm
+sudo modprobe overlay || true
+sudo modprobe br_netfilter || true
+
+cat <<EOF | sudo tee /etc/sysctl.d/k8s.conf
+net.bridge.bridge-nf-call-iptables  = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+net.ipv4.ip_forward                 = 1
+EOF
+sudo sysctl --system
+
+# Add Kubernetes community package repo for v1.37 (pkgs.k8s.io has per-minor repos)
+sudo mkdir -p -m 755 /etc/apt/keyrings
+curl -fsSL "https://pkgs.k8s.io/core:/stable:/${K8S_MINOR}/deb/Release.key" | sudo gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/${K8S_MINOR}/deb/ /" | sudo tee /etc/apt/sources.list.d/kubernetes.list
+
+# Update apt and install kube packages pinned to v1.37
+sudo apt-get update
+sudo apt-get install -y kubelet=${K8S_PKG_VERSION} kubeadm=${K8S_PKG_VERSION} kubectl=${K8S_PKG_VERSION}
+
+# Install cri-dockerd (binary tarball) and systemd units
+TMPDIR=$(mktemp -d)
+cd "${TMPDIR}"
+
+CRID_TGZ="cri-dockerd-${CRID_VER}.amd64.tgz"
+CRID_URL="https://github.com/Mirantis/cri-dockerd/releases/download/v${CRID_VER}/${CRID_TGZ}"
+echo "Downloading cri-dockerd from: ${CRID_URL}"
+wget -q --show-progress "${CRID_URL}"
+tar -xvf "${CRID_TGZ}"
+
+# Install the binary
+if [ -f "cri-dockerd/cri-dockerd" ]; then
+  sudo install -o root -g root -m 0755 cri-dockerd/cri-dockerd /usr/local/bin/cri-dockerd
+else
+  echo "ERROR: cri-dockerd binary not found in archive."
+  exit 1
+fi
+
+# Fetch systemd service files for cri-dockerd and patch to use /usr/local/bin
+sudo wget -q -O /etc/systemd/system/cri-docker.service \
+  "https://raw.githubusercontent.com/Mirantis/cri-dockerd/v${CRID_VER}/packaging/systemd/cri-docker.service"
+sudo wget -q -O /etc/systemd/system/cri-docker.socket \
+  "https://raw.githubusercontent.com/Mirantis/cri-dockerd/v${CRID_VER}/packaging/systemd/cri-docker.socket"
+
+sudo sed -i -e 's|/usr/bin/cri-dockerd|/usr/local/bin/cri-dockerd|g' /etc/systemd/system/cri-docker.service || true
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now cri-docker.socket
+sudo systemctl enable cri-docker.service
+sudo systemctl start cri-docker.service
+
+# Quick verification output
+echo "---- Installed versions ----"
+kubeadm version -o short || true
+kubelet --version || true
+kubectl version --client || true
+docker --version || true
+/usr/local/bin/cri-dockerd --version || true
+
+# Cleanup
+cd /
+rm -rf "${TMPDIR}"
+
+echo "Bootstrap complete. Next: run kubeadm init on control-plane or kubeadm join on worker with --cri-socket unix:///var/run/cri-dockerd.sock"
+
+
+
+
+2. Create a config file on master node (vi config.yaml) :
+
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: InitConfiguration
+localAPIEndpoint:
+  advertiseAddress: 172.31.18.33    # <--- set to your master node Private IP Address
+  bindPort: 6443
+nodeRegistration:
+  criSocket: unix:///var/run/cri-dockerd.sock
+---
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: ClusterConfiguration
+kubernetesVersion: v1.37.3
+networking:
+  podSubnet: 10.10.0.0/16
+
+
+
+3. Initialize the cluster (master node):
+
+sudo kubeadm init --config=config.yaml > cluster_initialized.txt
+  mkdir -p $HOME/.kube
+  sudo cp -i /etc/kubernetes/admin.conf $HOME/.kube/config
+  sudo chown $(id -u):$(id -g) $HOME/.kube/config
+
+
+4. Install the calico plugin (master node) :
+
+curl -fsSLO https://raw.githubusercontent.com/projectcalico/calico/v3.33.0/manifests/calico-vxlan.yaml
+# Azure needs VXLAN between workers even when both VMs share a subnet.
+sed -i '/name: CALICO_IPV4POOL_VXLAN/{n;s/CrossSubnet/Always/;}' calico-vxlan.yaml
+kubectl apply --server-side -f calico-vxlan.yaml
+
+
+5. Join the worker node using --cri-socket unix:///var/run/cri-dockerd.sock  (as a root user in worker nodes)
+
+On each worker, run the join command from cluster_initialized.txt and append:
+  --cri-socket unix:///var/run/cri-dockerd.sock
+
+Key Points :
+
+
+1. In the first step, execute the script using command "bash script.sh"
+
+2. In the second step, replace 'advertiseAddress' with private ip address of Master node and choose a pod subnet that does not overlap the Azure VNet, peered networks or service subnet (10.96.0.0/12).
+
+3. After initialization, kubeadm join command with token will also be present in "cluster_initialized.txt".
+
+4. Once cluster is created, use commands like "kubectl get nodes" and "kubectl get pods -A" in your master node to verify.
+
+5. To execute these commands in worker nodes, you need config file to be present in worker nodes.
+
+
+Trobleshooting :
+
+1. If you forgot or lost the token to join worker nodes, you can use this command to create it again -
+
+"kubeadm token create --print-join-command"
+
+2. You can also use command "kubeadm reset" to configure it again.
+
+3. To list all ports running use command -
+
+"sudo apt-get install net-tools"
+"sudo netstat -tuln"  or  "sudo ss -tuln"
+
+4. To get process id for specific port number -
+
+"sudo lsof -i :<port_number>"
+
+5. To kill the process id -
+
+"sudo kill <PID>"
+
+if still it's running - force stop and kill using command -
+
+"sudo kill -9 <PID>"
+
+6. Once the process is stopped or killed then you can execute your commands easily.
