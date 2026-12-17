@@ -1,3 +1,5 @@
+(Create 3 VMs - 1-master node and 2,3-worker node  (keep them in same network but different subnets.) 
+
 Kubernetes installation steps:
 
 1. Create a script on each machine (vi script.sh) :
