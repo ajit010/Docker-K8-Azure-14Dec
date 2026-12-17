@@ -1,0 +1,40 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shopcart
+  namespace: shopcart
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: shopcart
+  template:
+    metadata:
+      labels:
+        app: shopcart
+    spec:
+      containers:
+        - name: shopcart
+          image: ajitregistry4000.azurecr.io/shopcart-web-app:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 3000
+          env:
+            - name: PORT
+              value: "3000"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: shopcart-secret
+                  key: DATABASE_URL
+            - name: SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: shopcart-secret
+                  key: SESSION_SECRET
+          readinessProbe:
+            httpGet:
+              path: /api/products
+              port: 3000
+            initialDelaySeconds: 5
+            periodSeconds: 10
